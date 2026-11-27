@@ -99,6 +99,93 @@ def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResu
     return ActionResult(ok=entry is not None, message=message, entry=entry)
 
 
+# ── 专家评审轮次 / 汇总回执 API ──
+
+@router.get("/cross-module/review-rounds/{plan_id}")
+def review_rounds(plan_id: int) -> dict[str, Any]:
+    """查看方案各轮评审、回执和撤回记录，供意见回查。"""
+    from app.services import review_workflow as wf
+
+    plan = store.find("restoration_plan", plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail=f"修缮方案 {plan_id} 不存在或已归档")
+    wf.ensure_plan_state(plan)
+    return {
+        "plan": dict(plan),
+        "approval": wf.approval_view(plan),
+        "rounds": wf.rounds_of(plan_id),
+        "receipts": wf.receipts_of(plan_id),
+        "withdrawals": wf.withdrawals_of(plan_id),
+        "opinions": [
+            dict(r) for r in store.rows("expert_review")
+            if str(r.get("评审方案", "")).strip() == str(plan_id)
+        ],
+    }
+
+
+@router.get("/cross-module/review-approval/{plan_id}")
+def review_approval(plan_id: int) -> dict[str, Any]:
+    """修缮方案审核入口看到的唯一评审结论（含采用的轮次与回执）。"""
+    from app.services import review_workflow as wf
+
+    plan = store.find("restoration_plan", plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail=f"修缮方案 {plan_id} 不存在或已归档")
+    return wf.approval_view(plan)
+
+
+@router.post("/cross-module/review-approval/{plan_id}/withdraw", response_model=ActionResult)
+def withdraw_review(
+    plan_id: int,
+    payload: ActionPayload,
+    round_no: int | None = Query(default=None, alias="round"),
+) -> ActionResult:
+    """监理撤回本轮评审；同一轮重复撤回只处理一次。
+
+    ``round`` 可选，用于标识撤回请求发出时所在的轮次：断线重发时带上原轮次，
+    可判断这次请求还能不能继续处理。
+    """
+    from app.services import review_workflow as wf
+
+    plan = store.find("restoration_plan", plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail=f"修缮方案 {plan_id} 不存在或已归档")
+    entry = {"监理": "监理", "备注说明": payload.remark or ""}
+    if round_no is not None:
+        entry["评审轮次"] = round_no
+    updated, message = wf.withdraw_review(plan, entry)
+    return ActionResult(ok=updated is not None, message=message, entry=wf.approval_view(plan))
+
+
+@router.get("/{module}/{entry_id}/review-receipts")
+def entry_review_receipts(module: str, entry_id: int) -> dict[str, Any]:
+    """按评审意见或修缮方案查看汇总回执。"""
+    from app.services import review_workflow as wf
+
+    require_service(module)
+    if module == "expert_review":
+        entry = store.find(module, entry_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"评审意见 {entry_id} 不存在或已归档")
+        plan_id = wf.plan_id_of(entry)
+        return {
+            "entry": dict(entry),
+            "评审轮次": wf.round_of(entry),
+            "receipts": wf.receipts_of(plan_id),
+            "round": wf.get_round(plan_id, wf.round_of(entry)),
+        }
+    if module == "restoration_plan":
+        plan = store.find(module, entry_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"修缮方案 {entry_id} 不存在或已归档")
+        return {
+            "approval": wf.approval_view(plan),
+            "receipts": wf.receipts_of(entry_id),
+            "rounds": wf.rounds_of(entry_id),
+        }
+    raise HTTPException(status_code=400, detail="该模块不支持评审回执查询")
+
+
 # ── 跨模块联动查询 API ──
 
 @router.get("/cross-module/snapshot")
@@ -174,6 +261,45 @@ def get_dependent_status(module: str, entry_id: int) -> dict[str, Any]:
             if co.get("影响工序", "") == process:
                 result["upstream"].append({"module": "change_order", "id": co.get("id"),
                     "name": co.get("变更事项"), "status": co.get("status")})
+    elif module == "restoration_plan":
+        from app.services import review_workflow as wf
+
+        wf.ensure_plan_state(entry)
+        plan_id = entry.get("id")
+        approval = wf.approval_view(entry)
+        result["approval"] = approval
+        result["review"] = {
+            "当前评审轮次": approval["当前评审轮次"],
+            "采用轮次": approval["采用轮次"],
+            "汇总回执": approval["汇总回执"],
+            "审批待办": approval["审批待办"],
+            "回执": approval["回执"],
+            "各轮": wf.rounds_of(plan_id),
+            "撤回": wf.withdrawals_of(plan_id),
+        }
+        for review in store.rows("expert_review"):
+            if wf.plan_id_of(review) == str(plan_id):
+                result["upstream"].append({
+                    "module": "expert_review", "id": review.get("id"),
+                    "name": review.get("专家姓名"), "status": review.get("status"),
+                    "round": wf.round_of(review),
+                })
+    elif module == "expert_review":
+        from app.services import review_workflow as wf
+
+        plan_id = wf.plan_id_of(entry)
+        others = sorted(
+            (r for r in store.rows("expert_review")
+             if wf.plan_id_of(r) == plan_id and r.get("id") != entry.get("id")),
+            key=lambda r: (wf.round_of(r), wf.as_int(r.get("id"))),
+        )
+        for review in others:
+            result["upstream"].append({
+                "module": "expert_review", "id": review.get("id"),
+                "name": review.get("专家姓名"), "status": review.get("status"),
+                "round": wf.round_of(review),
+            })
+        result["review_receipts"] = wf.receipts_of(plan_id)
 
     return result
 

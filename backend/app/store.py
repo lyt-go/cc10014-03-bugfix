@@ -25,7 +25,8 @@ class Store:
 
     # ── 基础访问 ──
     def module_names(self) -> list[str]:
-        return sorted(self._tables)
+        # 下划线开头的是内部账本（评审轮次/回执/撤回），不算业务模块。
+        return sorted(name for name in self._tables if not name.startswith("_"))
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
@@ -55,20 +56,33 @@ class Store:
         return {"cards": cards, "modules": modules}
 
     # ── 幂等性 ──
-    def idempotent_key(self, module: str, entry_id: int, action: str) -> str:
-        """生成幂等键：模块+记录+动作+小时窗口，避免同小时重复请求。"""
-        hour_window = int(time.time() / 3600)
-        return f"{module}:{entry_id}:{action}:{hour_window}"
+    def idempotent_key(
+        self, module: str, entry_id: int, action: str, scope: str | int | None = None
+    ) -> str:
+        """生成幂等键：模块+记录+动作+小时窗口，避免同小时重复请求。
 
-    def check_idempotent(self, module: str, entry_id: int, action: str) -> bool:
+        scope 用于把动作限定在某一业务上下文里（如专家评审的轮次）。同一记录
+        在不同轮次里可以再次执行同一动作，不会被上一轮的旧请求占住资格。
+        """
+        hour_window = int(time.time() / 3600)
+        base = f"{module}:{entry_id}:{action}:{hour_window}"
+        if scope is None or str(scope) == "":
+            return base
+        return f"{base}:{scope}"
+
+    def check_idempotent(
+        self, module: str, entry_id: int, action: str, scope: str | int | None = None
+    ) -> bool:
         """检查是否已在幂等窗口内执行过。返回 True 表示已执行过。"""
-        key = self.idempotent_key(module, entry_id, action)
+        key = self.idempotent_key(module, entry_id, action, scope)
         with self._lock:
             return key in self._idempotent_log
 
-    def mark_idempotent(self, module: str, entry_id: int, action: str) -> None:
+    def mark_idempotent(
+        self, module: str, entry_id: int, action: str, scope: str | int | None = None
+    ) -> None:
         """标记动作已执行。"""
-        key = self.idempotent_key(module, entry_id, action)
+        key = self.idempotent_key(module, entry_id, action, scope)
         with self._lock:
             self._idempotent_log[key] = time.time()
             # 定期清理超过2小时的日志

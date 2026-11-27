@@ -32,6 +32,14 @@ class BaseModuleService:
         """动作执行后的跨模块副作用。返回受影响的联动条目列表。"""
         return []
 
+    def idempotency_scope(self, entry: dict[str, Any], action: str) -> str | int | None:
+        """动作幂等的业务作用域。默认按小时窗口，轮次类流程可覆盖。"""
+        return None
+
+    def prepare_action(self, entry: dict[str, Any], action: str) -> None:
+        """在幂等检查前推进业务上下文（如轮次），子类可覆盖。"""
+        return None
+
     # ── 基础 CRUD ──
     def list_entries(
         self,
@@ -80,13 +88,15 @@ class BaseModuleService:
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         """执行动作：幂等检查 -> 前置校验 -> 状态变更 -> 跨模块联动。"""
         # 幂等检查
-        if store.check_idempotent(self.MODULE, entry_id, action):
-            entry = store.find(self.MODULE, entry_id)
+        entry = store.find(self.MODULE, entry_id)
+        if entry is not None:
+            self.prepare_action(entry, action)
+        scope = self.idempotency_scope(entry, action) if entry else None
+        if store.check_idempotent(self.MODULE, entry_id, action, scope):
             if entry:
                 return entry, f"操作「{action}」已执行过，当前状态：{entry.get('status', '')}"
             return None, "操作已执行但记录可能已变更"
 
-        entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
 
@@ -113,7 +123,7 @@ class BaseModuleService:
             self.cross_module_effect(entry_id, action, entry)
 
             # 标记幂等
-            store.mark_idempotent(self.MODULE, entry_id, action)
+            store.mark_idempotent(self.MODULE, entry_id, action, scope)
             return entry, f"{self.ENTITY}已{action}"
         finally:
             store.release_resource(resource_key)

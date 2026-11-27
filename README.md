@@ -77,5 +77,22 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 专家评审轮次
+
+专家评审按「方案 + 轮次」组织，由 `backend/app/services/review_workflow.py` 维护：
+
+- 每轮汇总成功生成一张回执（`RCPT-<方案ID>-R<轮次>`），写入修缮方案的
+  「汇总回执 / 审批待办 / 评审轮次」；方案的评审轮次与汇总清单始终一致。
+- 汇总前检查本轮状态：只统计本轮意见，同名专家同轮重复提交只计一次；
+  不满足条件时返回还缺哪位专家的意见。
+- 发起复议或驳回方案会保留原轮次意见并开启下一轮；旧轮次意见可按轮次回查。
+- 幂等键带轮次，上一轮的「开始评审 / 汇总意见」旧请求不会占用本轮资格。
+- 汇总回执发布后，监理撤回与本轮结果冲突，只登记冲突、不改写方案结论；
+  同一（方案, 轮次）的撤回请求只处理一次，断线重发不会重复生效。
+
+相关接口：`GET /api/cross-module/review-rounds/{plan_id}`、
+`GET /api/cross-module/review-approval/{plan_id}`、
+`POST /api/cross-module/review-approval/{plan_id}/withdraw`。
+
 领域：应用开发
 子方向：web前端/全栈开发

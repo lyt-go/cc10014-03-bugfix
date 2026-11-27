@@ -621,3 +621,302 @@ def test_completion_summary_requires_all_work_complete():
     # 如果还有未完成工序，提交应该失败
     # 注意：初始seed数据有部分工序未完成
     assert update is None or "未完成" in msg or len(update) > 0
+
+# ═══════════════════════════════════════════════════════════════════
+# 测试16：专家评审多轮流转（C-11 场景）
+# ═══════════════════════════════════════════════════════════════════
+
+def _seed_plan_with_experts(code="C-11", experts=("张工", "李工")):
+    """构造待审核方案和本轮专家意见，返回 (方案, {专家名: 意见记录})。"""
+    plan = ensure_entry(plan_service, {
+        "方案编号": code,
+        "对应勘查": "3",
+        "修缮工艺": "落架大修",
+    })
+    apply_action(plan_service, plan["id"], "提交审核")
+    opinions = {}
+    for name in experts:
+        entry, missing = expert_service.create_entry({
+            "评审方案": str(plan["id"]),
+            "专家姓名": name,
+            "专业领域": "结构",
+        })
+        assert missing == []
+        opinions[name] = entry
+    return plan, opinions
+
+
+def test_review_two_rounds_receipts_and_approval_round():
+    """连续两轮评审：每轮都生成回执，方案审批采用最新一轮。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    assert wf.receipt_for(plan["id"], 1) is not None
+    assert plan["评审轮次"] == 1
+    assert "RCPT-" in plan["审批待办"]
+
+    # 发起复议开启第2轮；第一轮意见原样保留
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "发起复议")
+    assert update is not None, msg
+    assert plan["当前评审轮次"] == 2
+    round1 = [r for r in store.rows("expert_review")
+              if str(r.get("评审方案")) == str(plan["id"]) and r.get("评审轮次") == 1]
+    assert {r["专家姓名"] for r in round1} >= {"张工", "李工"}
+
+    for name, entry in opinions.items():
+        if name != "李工":
+            update, msg = expert_service.run_action(entry["id"], "开始评审")
+            assert update is not None, msg
+            assert entry["评审轮次"] == 2
+
+    # 缺专家时不能汇总，并点名缺谁
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is None
+    assert "李工" in msg and "缺" in msg
+
+    update, msg = expert_service.run_action(opinions["李工"]["id"], "开始评审")
+    assert update is not None, msg
+    assert opinions["李工"]["评审轮次"] == 2
+    opinions["李工"]["status"] = "评审中"
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    receipt2 = wf.receipt_for(plan["id"], 2)
+    assert receipt2 is not None and receipt2["评审轮次"] == 2
+    assert plan["评审轮次"] == 2
+    assert plan["汇总回执"] == receipt2["回执编号"]
+    assert len({r["回执编号"] for r in wf.receipts_of(plan["id"])}) == 2
+
+
+def test_review_duplicate_expert_same_round_counts_once():
+    """同轮同名专家重复提交只计一次，上一轮同名意见不计入本轮。"""
+    from app.services import review_workflow as wf
+    from app.services.base import BaseModuleService
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    # 绕过 create 去重复刻一条同轮同名意见
+    duplicate, _ = BaseModuleService.create_entry(expert_service, {
+        "评审方案": str(plan["id"]), "专家姓名": "张工", "专业领域": "结构", "评审轮次": 1,
+    })
+    # 上一轮的历史同名意见（轮次不同）
+    previous, _ = BaseModuleService.create_entry(expert_service, {
+        "评审方案": str(plan["id"]), "专家姓名": "李工", "专业领域": "结构", "评审轮次": 0,
+    })
+    previous["评审轮次"] = 0
+
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    receipt = wf.receipt_for(plan["id"], 1)
+    assert receipt is not None
+    assert receipt["意见数"] == 2
+    assert {x["专家姓名"] for x in receipt["专家意见"]} == {"张工", "李工"}
+    assert all(x["评审轮次"] == 1 for x in receipt["专家意见"])
+
+
+def test_review_withdraw_after_second_round_summary_conflicts():
+    """第二轮汇总发布后监理撤回冲突，方案只保留一个能说明评审资格的结论。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+    apply_action(expert_service, opinions["张工"]["id"], "发起复议")
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+    assert plan["评审轮次"] == 2
+
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理甲"})
+    assert updated is None
+    assert "冲突" in msg
+    assert plan["status"] == "已通过"
+    assert plan["评审轮次"] == 2
+    assert plan["审批结论"] == "通过"
+    withdrawal = wf.withdrawal_for(plan["id"], 2)
+    assert withdrawal is not None and withdrawal["status"] == "冲突未生效"
+
+    # 断线重发：同一轮撤回不再处理
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理甲"})
+    assert updated is None
+    assert withdrawal["重复次数"] == 1
+    assert plan["评审轮次"] == 2
+
+
+def test_review_withdraw_once_then_resend_is_idempotent():
+    """监理撤回只处理一次，断线重发不重复生效。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    apply_action(expert_service, opinions["张工"]["id"], "开始评审")
+
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理乙"})
+    assert updated is not None, msg
+    assert plan["status"] == "已驳回"
+    withdrawal = wf.withdrawal_for(plan["id"], 1)
+    assert withdrawal["status"] == "已处理"
+
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理乙"})
+    assert updated is None
+    assert "重复" in msg or "不再生效" in msg
+    assert withdrawal["重复次数"] == 1
+
+
+def test_review_summary_does_not_take_previous_round_same_expert():
+    """汇总清单与方案审批的轮次一致，上一轮意见可回查但不计入本轮。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+    apply_action(expert_service, opinions["张工"]["id"], "发起复议")
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+
+    evaluation = wf.evaluate_round(plan["id"], 2)
+    assert evaluation["缺失专家"] == []
+    assert {r["专家姓名"] for r in evaluation["意见"]} == {"张工", "李工"}
+    # 第1轮仍有可回查的历史意见
+    assert len(wf.opinions_of(plan["id"], 1)) >= 2
+    assert all(wf.round_of(r) == 1 for r in wf.opinions_of(plan["id"], 1))
+
+
+def test_review_start_after_old_round_request_not_blocked():
+    """上一轮「开始评审/汇总」的旧请求不占用本轮资格。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+
+    # 旧请求：再点一次开始评审，仍是上一轮
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "开始评审")
+    assert update is not None
+
+    apply_action(expert_service, opinions["张工"]["id"], "发起复议")
+    # 本轮重新开始不应被上一轮的幂等键挡住
+    for entry in opinions.values():
+        update, msg = expert_service.run_action(entry["id"], "开始评审")
+        assert update is not None, msg
+        assert entry["status"] == "评审中"
+        assert entry["评审轮次"] == 2
+
+    # 上一轮的旧汇总请求也不能被当成本轮已汇总
+    assert wf.receipt_for(plan["id"], 2) is None
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    assert wf.receipt_for(plan["id"], 2) is not None
+
+
+def test_plan_approval_waits_for_current_round_receipt():
+    """有评审的方案必须等本轮回执，未满足汇总条件时说明缺哪位专家。"""
+    plan, opinions = _seed_plan_with_experts()
+    apply_action(expert_service, opinions["张工"]["id"], "开始评审")
+
+    update, msg = plan_service.run_action(plan["id"], "审核通过")
+    assert update is None
+    assert "李工" in msg
+
+    # 只汇总张工不够，李工未开始
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is None
+    assert "李工" in msg
+
+
+def test_review_round_api_view_consistent():
+    """审核视图只返回一个轮次和对应回执。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+
+    approval = wf.approval_view(plan)
+    assert approval["采用轮次"] == approval["评审轮次"] == 1
+    assert approval["回执"]["回执编号"] == approval["汇总回执"]
+    assert approval["当前评审轮次"] == 1
+
+
+def test_c11_two_rounds_withdraw_conflict_and_approval_round():
+    """C-11：两轮评审后监理撤回冲突、断线重发，审核入口采用第二轮结论。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts(code="C-11")
+    # 第一轮汇总
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+    assert plan["评审轮次"] == 1
+
+    # 复议后第二轮
+    apply_action(expert_service, opinions["张工"]["id"], "发起复议")
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    assert plan["评审轮次"] == 2
+
+    # 汇总清单与方案审批轮次一致
+    receipts = wf.receipts_of(plan["id"])
+    assert [r["评审轮次"] for r in receipts] == [1, 2]
+    approval = wf.approval_view(plan)
+    assert approval["采用轮次"] == approval["评审轮次"] == 2
+    assert approval["汇总回执"] == receipts[-1]["回执编号"]
+    assert approval["回执"]["评审轮次"] == 2
+
+    # 撤回与本轮结果冲突
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理丙", "评审轮次": 2})
+    assert updated is None
+    assert "冲突" in msg
+    assert plan["评审轮次"] == 2 and plan["审批结论"] == "通过"
+
+    # 断线重发：原撤回不能继续处理
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理丙", "评审轮次": 2})
+    assert updated is None
+    withdrawal = wf.withdrawal_for(plan["id"], 2)
+    assert withdrawal["status"] == "冲突未生效"
+    assert withdrawal["重复次数"] == 1
+    assert "不能继续处理" in msg
+    # 方案仍只有一个结论
+    assert wf.approval_view(plan)["采用轮次"] == 2
+
+    # 旧轮次撤回请求也已失效，不影响当前结论
+    updated, msg = wf.withdraw_review(plan, {"监理": "监理丙", "评审轮次": 1})
+    assert updated is None
+    assert "失效" in msg or "不能继续处理" in msg
+    assert plan["评审轮次"] == 2
+
+
+def test_review_stale_previous_round_summary_request_does_not_publish():
+    """上一轮的「汇总意见」旧请求在本轮不生效，也不会误发布本轮回执。"""
+    from app.services import review_workflow as wf
+
+    plan, opinions = _seed_plan_with_experts()
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    apply_action(expert_service, opinions["张工"]["id"], "汇总意见")
+    apply_action(expert_service, opinions["张工"]["id"], "发起复议")
+
+    # 复议后，旧意见记录仍停留在第1轮，直接对它发起汇总
+    stale = opinions["张工"]
+    assert wf.round_of(stale) == 1
+    update, msg = expert_service.run_action(stale["id"], "汇总意见")
+    # 这是第1轮的旧请求，不应生成本轮（第2轮）回执
+    assert wf.receipt_for(plan["id"], 2) is None
+    assert plan["当前评审轮次"] == 2
+
+    # 开始本轮后，旧请求也不该抢占资格
+    for entry in opinions.values():
+        apply_action(expert_service, entry["id"], "开始评审")
+    update, msg = expert_service.run_action(opinions["张工"]["id"], "汇总意见")
+    assert update is not None, msg
+    assert wf.receipt_for(plan["id"], 2) is not None
